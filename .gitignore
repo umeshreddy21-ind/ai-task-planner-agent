@@ -1,0 +1,5 @@
+.env
+__pycache__/
+*.py[cod]
+task_planner.db
+.venv/
