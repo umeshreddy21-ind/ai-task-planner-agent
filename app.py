@@ -14,7 +14,7 @@ import database as db
 
 st.set_page_config(
     page_title="Mini AI Task Planner", page_icon="✦", layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 db.initialize_database()
 
