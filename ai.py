@@ -3,6 +3,7 @@
 import json
 import os
 from collections import defaultdict
+from datetime import date
 
 from dotenv import load_dotenv
 
@@ -147,18 +148,24 @@ def _offline_answer(question: str, tasks: list[dict]) -> str:
 
     q = question.lower()
     if "important" in q or "priority" in q:
-        top = sorted(pending, key=lambda t: (PRIORITIES.get(t["priority"], "Low") != "High", t["day_number"]))[0]
-        return f"Your next highest-priority task is Day {top['day_number']}: {top['description']} ({top['priority']} priority, {top['estimated_minutes']} min)."
+        top = sorted(pending, key=lambda t: (PRIORITIES.get(t["priority"], "Low") != "High", t.get("due_date", "9999"), t["day_number"]))[0]
+        due_label = top.get("due_date") or f"Day {top['day_number']}"
+        return f"Your next highest-priority task is due {due_label}: {top['description']} ({top['priority']} priority, {top['estimated_minutes']} min)."
     if "today" in q:
-        first_day = min(task["day_number"] for task in pending)
-        todays = [task for task in pending if task["day_number"] == first_day]
+        today = date.today().isoformat()
+        todays = [task for task in pending if task.get("due_date", today) <= today]
+        if not todays:
+            next_date = min(task.get("due_date", "9999") for task in pending)
+            todays = [task for task in pending if task.get("due_date") == next_date]
+            return f"Nothing is due today. Your next planned work is for {next_date}: {todays[0]['description']}."
         titles = "; ".join(task["description"] for task in todays[:3])
-        return f"Start with Day {first_day}: {titles}. That is the earliest day with pending work."
+        return f"You have {len(todays)} task(s) due today or overdue. Start with: {titles}."
     if "finish" in q or "pending" in q or "how" in q:
         first_day = min(task["day_number"] for task in pending)
         count = len(pending)
         return f"You have {count} pending task(s) and {len(completed)} completed. Start with the {pending[0]['priority'].lower()}-priority task on Day {first_day}, work through one day at a time, and mark each task done as you finish it."
-    return f"You have {len(pending)} pending task(s). The next one is Day {pending[0]['day_number']}: {pending[0]['description']}."
+    due_label = pending[0].get("due_date") or f"Day {pending[0]['day_number']}"
+    return f"You have {len(pending)} pending task(s). The next one is due {due_label}: {pending[0]['description']}."
 
 
 def answer_question(question: str, goal: dict, tasks: list[dict]) -> tuple[str, bool]:
@@ -172,6 +179,7 @@ def answer_question(question: str, goal: dict, tasks: list[dict]) -> tuple[str, 
             task_context = [
                 {
                     "day": task["day_number"],
+                    "due_date": task.get("due_date"),
                     "description": task["description"],
                     "duration_minutes": task["estimated_minutes"],
                     "priority": task["priority"],
@@ -180,7 +188,7 @@ def answer_question(question: str, goal: dict, tasks: list[dict]) -> tuple[str, 
                 for task in tasks
             ]
             prompt = f"""You are a concise task planning assistant. Answer the user's question using only this saved goal and task data.
-Do not invent tasks or claim work is complete unless the data says so. If asked what to do today, start with the earliest day that still has pending tasks.
+Do not invent tasks or claim work is complete unless the data says so. If asked what to do today, use the current date {date.today().isoformat()} and prioritize pending tasks due today or overdue. If none are due, say when the next task is scheduled.
 Goal: {goal['description']}
 Tasks JSON: {json.dumps(task_context, ensure_ascii=False)}
 Question: {question}"""

@@ -1,6 +1,9 @@
 """Streamlit interface for the Mini AI Task Planner."""
 
-from datetime import date
+import calendar as calendar_lib
+import csv
+from datetime import date, datetime, timedelta
+from io import StringIO
 from pathlib import Path
 import html
 import sys
@@ -10,6 +13,112 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).parent))
 import ai
 import database as db
+
+
+def current_streak(events: list[dict], today: date | None = None) -> int:
+    """Count consecutive local calendar days with at least one completed task."""
+    today = today or date.today()
+    completed_days = set()
+    for event in events:
+        try:
+            completed_days.add(date.fromisoformat(str(event["completed_at"])[:10]))
+        except (KeyError, ValueError):
+            continue
+    cursor = today if today in completed_days else today - timedelta(days=1)
+    streak = 0
+    while cursor in completed_days:
+        streak += 1
+        cursor -= timedelta(days=1)
+    return streak
+
+
+def export_csv(tasks: list[dict]) -> str:
+    """Create a simple spreadsheet-friendly task export."""
+    output = StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["Date", "Day", "Task", "Minutes", "Priority", "Status"])
+    for task in tasks:
+        writer.writerow([
+            task.get("due_date", ""), task["day_number"], task["description"],
+            task["estimated_minutes"], task["priority"],
+            "Completed" if task["completed"] else "Pending",
+        ])
+    return output.getvalue()
+
+
+def printable_html(goal: dict, tasks: list[dict]) -> str:
+    """Build a standalone print-friendly plan the user can save as PDF."""
+    rows = []
+    for task in tasks:
+        status = "✓ Completed" if task["completed"] else "□ Pending"
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(task.get('due_date', '')))}</td>"
+            f"<td>{html.escape(task['description'])}</td>"
+            f"<td>{task['estimated_minutes']} min</td>"
+            f"<td>{html.escape(task['priority'])}</td>"
+            f"<td>{status}</td></tr>"
+        )
+    safe_goal = html.escape(goal["description"])
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Task plan</title>
+<style>body{{font:16px/1.5 Arial,sans-serif;max-width:1000px;margin:40px auto;padding:0 20px;color:#17243b}}h1{{line-height:1.2}}button{{padding:10px 16px;margin:12px 0 20px;border:0;border-radius:8px;background:#315fae;color:white;font-weight:bold;cursor:pointer}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;text-align:left;border-bottom:1px solid #dce3eb}}th{{background:#f2f6fb}}@media print{{button{{display:none}}body{{margin:0;max-width:none}}}}</style></head>
+<body><button onclick="window.print()">Print / Save as PDF</button><h1>{safe_goal}</h1>
+<p>{goal['days']} day plan · {goal['hours_per_day']:g} hours per day</p>
+<table><thead><tr><th>Date</th><th>Task</th><th>Time</th><th>Priority</th><th>Status</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></body></html>"""
+
+
+def render_task(task: dict, today: date, allow_reschedule: bool = False) -> None:
+    """Render one task with completion, edit, delete, and overdue actions."""
+    due_text = str(task.get("due_date") or "")
+    try:
+        due = date.fromisoformat(due_text)
+    except ValueError:
+        due = today
+
+    with st.container(key=f"task_card_{task['id']}"):
+        col_check, col_text, col_priority, col_time = st.columns(
+            [0.45, 5.3, 1.05, 0.8], vertical_alignment="center"
+        )
+        with col_check:
+            checked = st.checkbox(
+                "Completed", value=bool(task["completed"]), key=f"complete_{task['id']}",
+                label_visibility="collapsed",
+            )
+            if checked != bool(task["completed"]):
+                timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+                db.set_task_completed(task["id"], checked, completed_at=timestamp)
+                st.rerun()
+        with col_text:
+            title = f"~~{task['description']}~~" if task["completed"] else f"**{task['description']}**"
+            st.markdown(title)
+            status = "Completed" if task["completed"] else f"Due {due.strftime('%a, %b')} {due.day}"
+            st.caption(status)
+        with col_priority:
+            priority_class = task["priority"].lower() if task["priority"] in {"High", "Medium", "Low"} else "medium"
+            st.markdown(f'<span class="priority-pill priority-{priority_class}">{html.escape(task["priority"])}</span>', unsafe_allow_html=True)
+        with col_time:
+            minutes = task["estimated_minutes"]
+            time_label = f"{minutes // 60}h {minutes % 60}m" if minutes >= 60 else f"{minutes}m"
+            st.caption(f"◷ {time_label}")
+
+        if allow_reschedule and not task["completed"] and due < today:
+            if st.button("↗ Move to today", key=f"move_today_{task['id']}"):
+                db.reschedule_task(task["id"], today.isoformat())
+                st.session_state["plan_notice"] = "Task moved to today."
+                st.rerun()
+
+        with st.expander("✎  Edit or remove task"):
+            edited = st.text_input("Task description", value=task["description"], key=f"edit_{task['id']}")
+            edit_col, delete_col = st.columns(2)
+            with edit_col:
+                if st.button("Save changes", key=f"save_{task['id']}", disabled=not edited.strip()):
+                    db.update_task_description(task["id"], edited.strip())
+                    st.rerun()
+            with delete_col:
+                if st.button("Delete task", key=f"delete_{task['id']}"):
+                    db.delete_task(task["id"])
+                    st.rerun()
 
 
 st.set_page_config(
@@ -48,7 +157,7 @@ h1,h2,h3 { letter-spacing:-.035em; color:#17243b; }
 .ring-center { z-index:1; text-align:center; color:white; }
 .ring-value { display:block; font-size:1.55rem; line-height:1; font-weight:800; }
 .ring-caption { color:#c9e4e2; font-size:.76rem; }
-.metric-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:13px; margin:17px 0 25px; }
+.metric-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:13px; margin:17px 0 25px; }
 .metric-card { min-height:114px; position:relative; overflow:hidden; padding:17px 19px; border:1px solid var(--line); border-radius:18px; background:#fff; box-shadow:0 8px 24px #19375709; }
 .metric-card:after { content:""; position:absolute; width:70px; height:70px; border-radius:50%; right:-16px; top:-24px; background:var(--wash,#eaf8f4); }
 .metric-label { color:#77869b; font-size:.78rem; font-weight:750; letter-spacing:.04em; text-transform:uppercase; }
@@ -77,6 +186,9 @@ h1,h2,h3 { letter-spacing:-.035em; color:#17243b; }
 [class*="st-key-task_card_"] [data-testid="stCaptionContainer"] { margin-top:-2px; }
 .empty-steps { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; margin-top:17px; }
 .empty-step { padding:20px; border:1px solid var(--line); border-radius:18px; background:#fff; }
+.calendar-cell { min-height:122px; border:1px solid #e4eaf2; border-radius:12px; background:#fff; padding:8px; margin:3px 0; }
+.calendar-cell-muted { opacity:.38; }
+.history-item { padding:10px 13px; margin:7px 0; border:1px solid #e6ebf2; border-radius:12px; background:#fff; }
 .step-number { color:#4a73e9; font-size:.78rem; font-weight:850; letter-spacing:.12em; }
 .step-title { margin:8px 0 5px; color:#1a2a42; font-size:1.02rem; font-weight:800; }
 .step-copy { color:#78869a; font-size:.88rem; line-height:1.5; }
@@ -92,6 +204,7 @@ div[data-testid="stButton"] button { border-radius:11px; font-weight:700; }
 with st.sidebar:
     st.title("✦ Mini Planner")
     st.caption("A little structure goes a long way.")
+    st.caption(f"Storage: {db.database_mode()}")
     with st.form("goal_form", clear_on_submit=True):
         st.subheader("Create a goal")
         goal_text = st.text_area(
@@ -113,7 +226,7 @@ with st.sidebar:
             with st.spinner("Building your plan…"):
                 goal_id = db.create_goal(
                     goal_text.strip(), int(days), float(hours), priority,
-                    deadline.isoformat() if deadline else None,
+                    deadline.isoformat() if deadline else None, start_date=date.today().isoformat(),
                 )
                 generated, used_gemini, _ = ai.generate_plan(goal_text.strip(), int(days), float(hours), priority)
                 db.add_tasks(goal_id, generated)
@@ -159,6 +272,9 @@ if not goal:
     st.stop()
 
 tasks = db.get_tasks(goal["id"])
+today = date.today()
+history = db.get_completion_history(goal["id"])
+streak = current_streak(history, today)
 completed_count = sum(bool(task["completed"]) for task in tasks)
 pending_tasks = [task for task in tasks if not task["completed"]]
 pending_count = len(pending_tasks)
@@ -187,6 +303,7 @@ st.markdown(f"""
   <div class="metric-card" style="--wash:#eaf0ff"><div class="metric-label">Completed</div><div class="metric-value">{completed_count}</div><div class="metric-foot">{progress}% of your plan finished</div></div>
   <div class="metric-card" style="--wash:#fff4df"><div class="metric-label">Still to do</div><div class="metric-value">{pending_count}</div><div class="metric-foot">Small steps add up</div></div>
   <div class="metric-card" style="--wash:#f4ecff"><div class="metric-label">Daily capacity</div><div class="metric-value">{goal['hours_per_day']:g}<span style="font-size:1rem;color:#7f8da0"> hr</span></div><div class="metric-foot">Available each day</div></div>
+  <div class="metric-card" style="--wash:#fff0e8"><div class="metric-label">Current streak</div><div class="metric-value">🔥 {streak}</div><div class="metric-foot">Consecutive active days</div></div>
 </div>
 """, unsafe_allow_html=True)
 st.progress(progress, text=f"Plan progress · {completed_count} of {len(tasks)} tasks complete")
@@ -195,10 +312,15 @@ overview_left, overview_right = st.columns([1.1, 0.9], gap="medium")
 with overview_left:
     st.markdown('<div class="section-kicker">A GOOD PLACE TO START</div><div class="section-title">Your next focus</div>', unsafe_allow_html=True)
     if pending_tasks:
-        next_task = min(pending_tasks, key=lambda task: (task["day_number"], task["id"]))
+        next_task = min(pending_tasks, key=lambda task: (task.get("due_date") or "9999", task["day_number"], task["id"]))
+        try:
+            next_due = date.fromisoformat(str(next_task.get("due_date")))
+            next_label = "OVERDUE" if next_due < today else ("DUE TODAY" if next_due == today else next_due.strftime("%b ") + str(next_due.day).upper())
+        except ValueError:
+            next_label = f"DAY {next_task['day_number']:02d}"
         priority_class = next_task["priority"].lower() if next_task["priority"] in {"High", "Medium", "Low"} else "medium"
         st.markdown(f"""
-        <div class="overview-card"><div class="focus-eyebrow">NEXT UP · DAY {next_task['day_number']:02d}</div>
+        <div class="overview-card"><div class="focus-eyebrow">NEXT UP · {html.escape(next_label)}</div>
         <div class="focus-title">{html.escape(next_task['description'])}</div>
         <div class="focus-meta"><span class="priority-pill priority-{priority_class}">{html.escape(next_task['priority'])} priority</span> &nbsp;·&nbsp; {next_task['estimated_minutes']} min</div></div>
         """, unsafe_allow_html=True)
@@ -225,7 +347,7 @@ with overview_right:
         st.markdown('<div class="overview-card"><div class="focus-meta">No tasks yet. Regenerate your plan to add daily work.</div></div>', unsafe_allow_html=True)
 
 st.markdown('<div style="height:14px"></div>', unsafe_allow_html=True)
-actions = st.columns([1.2, 4.8])
+actions = st.columns([1.2, 1.15, 1.25])
 with actions[0]:
     if st.button("↻  Refresh my plan", use_container_width=True, disabled=not goal):
         with st.spinner("Refreshing your plan…"):
@@ -234,50 +356,145 @@ with actions[0]:
             db.add_tasks(goal["id"], generated)
         st.session_state["plan_notice"] = "Your plan has been refreshed." if used_gemini else "A sample plan was created. Add a Gemini key in Secrets for tailored AI plans."
         st.rerun()
+with actions[1]:
+    st.download_button(
+        "⇩  Export CSV", data=export_csv(tasks), file_name=f"task-plan-{goal['id']}.csv",
+        mime="text/csv", use_container_width=True,
+    )
+with actions[2]:
+    st.download_button(
+        "▤  Printable plan", data=printable_html(goal, tasks),
+        file_name=f"task-plan-{goal['id']}.html", mime="text/html", use_container_width=True,
+    )
+st.caption("Open the printable HTML file and choose Print / Save as PDF.")
 
-st.markdown('<div class="section-kicker">MAKE IT HAPPEN</div><div class="section-title">Your day-by-day plan</div>', unsafe_allow_html=True)
-if not tasks:
-    st.warning("This goal does not have tasks yet. Refresh your plan to add them.")
-else:
-    grouped = {}
+with st.expander("＋  Quick-add a task", expanded=False):
+    with st.form(f"quick_add_form_{goal['id']}"):
+        first_row = st.columns([2.5, 1.1])
+        with first_row[0]:
+            manual_description = st.text_input("Task", placeholder="e.g. Review chapter 3 notes")
+        with first_row[1]:
+            manual_date = st.date_input("Due date", value=today, key=f"quick_date_{goal['id']}")
+        second_row = st.columns([1, 1, 1.2])
+        with second_row[0]:
+            manual_minutes = st.number_input("Minutes", min_value=5, max_value=1440, value=30, step=5)
+        with second_row[1]:
+            manual_priority = st.selectbox("Priority", ["High", "Medium", "Low"], key=f"quick_priority_{goal['id']}")
+        with second_row[2]:
+            add_manual_task = st.form_submit_button("Add task", type="primary", use_container_width=True)
+    if add_manual_task:
+        if not manual_description.strip():
+            st.error("Enter a short task description first.")
+        else:
+            db.create_task(goal["id"], manual_description.strip(), manual_date.isoformat(),
+                           int(manual_minutes), manual_priority)
+            st.session_state["plan_notice"] = "Your task was added to the plan."
+            st.rerun()
+
+view = st.radio(
+    "Choose a planner view", ["Today & overdue", "Full plan", "Calendar", "History"],
+    horizontal=True, label_visibility="collapsed", key=f"planner_view_{goal['id']}",
+)
+
+if view == "Today & overdue":
+    st.markdown('<div class="section-kicker">YOUR NEXT STEPS</div><div class="section-title">Today and overdue</div>', unsafe_allow_html=True)
+    overdue_tasks = []
+    due_today_tasks = []
     for task in tasks:
-        grouped.setdefault(task["day_number"], []).append(task)
-    for day_number, day_tasks in sorted(grouped.items()):
-        day_done = sum(bool(task["completed"]) for task in day_tasks)
-        day_minutes = sum(task["estimated_minutes"] for task in day_tasks)
-        with st.container(key=f"day_section_{day_number}", border=True):
-            st.markdown(f'<div class="day-header"><div><div class="day-title">Day {day_number:02d}</div><div class="day-subtitle">{day_minutes} min planned · {day_done}/{len(day_tasks)} complete</div></div><div class="day-count">{int(day_done / len(day_tasks) * 100)}% done</div></div>', unsafe_allow_html=True)
-            for task in day_tasks:
-                with st.container(key=f"task_card_{task['id']}"):
-                    col_check, col_text, col_priority, col_time = st.columns([0.45, 5.3, 1.05, 0.8], vertical_alignment="center")
-                    with col_check:
-                        checked = st.checkbox("Completed", value=bool(task["completed"]), key=f"complete_{task['id']}", label_visibility="collapsed")
-                        if checked != bool(task["completed"]):
-                            db.set_task_completed(task["id"], checked)
-                            st.rerun()
-                    with col_text:
-                        title = f"~~{task['description']}~~" if task["completed"] else f"**{task['description']}**"
-                        st.markdown(title)
-                        st.caption("Completed" if task["completed"] else "A clear, focused step")
-                    with col_priority:
-                        priority_class = task["priority"].lower() if task["priority"] in {"High", "Medium", "Low"} else "medium"
-                        st.markdown(f'<span class="priority-pill priority-{priority_class}">{html.escape(task["priority"])}</span>', unsafe_allow_html=True)
-                    with col_time:
-                        mins = task["estimated_minutes"]
-                        time_label = f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins}m"
-                        st.caption(f"◷ {time_label}")
-                    with st.expander("✎  Edit or remove task"):
-                        edit_key = f"edit_{task['id']}"
-                        edited = st.text_input("Task description", value=task["description"], key=edit_key)
-                        edit_col, delete_col = st.columns(2)
-                        with edit_col:
-                            if st.button("Save changes", key=f"save_{task['id']}", disabled=not edited.strip()):
-                                db.update_task_description(task["id"], edited.strip())
-                                st.rerun()
-                        with delete_col:
-                            if st.button("Delete task", key=f"delete_{task['id']}"):
-                                db.delete_task(task["id"])
-                                st.rerun()
+        try:
+            due = date.fromisoformat(str(task.get("due_date")))
+        except ValueError:
+            continue
+        if not task["completed"] and due < today:
+            overdue_tasks.append(task)
+        elif due == today:
+            due_today_tasks.append(task)
+    if not overdue_tasks and not due_today_tasks:
+        st.success("You are clear for today. Enjoy the breathing room or get ahead with the full plan.")
+    if overdue_tasks:
+        st.markdown(f"**Overdue · {len(overdue_tasks)} task(s)**")
+        st.caption("Move a task to today with one click, or complete it here.")
+        for task in overdue_tasks:
+            render_task(task, today, allow_reschedule=True)
+    if due_today_tasks:
+        st.markdown(f"**Due today · {len(due_today_tasks)} task(s)**")
+        for task in due_today_tasks:
+            render_task(task, today)
+
+elif view == "Full plan":
+    st.markdown('<div class="section-kicker">MAKE IT HAPPEN</div><div class="section-title">Your day-by-day plan</div>', unsafe_allow_html=True)
+    if not tasks:
+        st.warning("This goal does not have tasks yet. Refresh your plan to add them.")
+    else:
+        grouped = {}
+        for task in tasks:
+            grouped.setdefault(task.get("due_date") or "", []).append(task)
+        for date_key, day_tasks in sorted(grouped.items()):
+            try:
+                task_date = date.fromisoformat(date_key)
+                date_label = task_date.strftime("%A, %B ") + str(task_date.day)
+                day_number = min(task["day_number"] for task in day_tasks)
+            except ValueError:
+                date_label, day_number = "Date not set", day_tasks[0]["day_number"]
+            day_done = sum(bool(task["completed"]) for task in day_tasks)
+            day_minutes = sum(task["estimated_minutes"] for task in day_tasks)
+            with st.container(key=f"day_section_{date_key.replace('-', '_') or day_number}", border=True):
+                st.markdown(f'<div class="day-header"><div><div class="day-title">Day {day_number:02d} · {html.escape(date_label)}</div><div class="day-subtitle">{day_minutes} min planned · {day_done}/{len(day_tasks)} complete</div></div><div class="day-count">{int(day_done / len(day_tasks) * 100)}% done</div></div>', unsafe_allow_html=True)
+                for task in day_tasks:
+                    render_task(task, today)
+
+elif view == "Calendar":
+    st.markdown('<div class="section-kicker">SEE THE SHAPE OF YOUR WEEK</div><div class="section-title">Calendar</div>', unsafe_allow_html=True)
+    months = sorted({str(task.get("due_date") or today.isoformat())[:7] for task in tasks}) or [today.strftime("%Y-%m")]
+    month_value = st.selectbox(
+        "Month", months,
+        format_func=lambda value: date.fromisoformat(value + "-01").strftime("%B %Y"),
+        key=f"calendar_month_{goal['id']}",
+    )
+    year, month_number = map(int, month_value.split("-"))
+    by_date = {}
+    for task in tasks:
+        by_date.setdefault(str(task.get("due_date") or ""), []).append(task)
+    weekday_columns = st.columns(7)
+    for column, weekday in zip(weekday_columns, calendar_lib.day_abbr):
+        with column:
+            st.caption(weekday)
+    for week in calendar_lib.Calendar(firstweekday=0).monthdatescalendar(year, month_number):
+        columns = st.columns(7)
+        for column, calendar_day in zip(columns, week):
+            with column:
+                cell_tasks = by_date.get(calendar_day.isoformat(), []) if calendar_day.month == month_number else []
+                cell_class = "calendar-cell" if calendar_day.month == month_number else "calendar-cell calendar-cell-muted"
+                snippets = []
+                for task in cell_tasks[:3]:
+                    icon = "✓" if task["completed"] else "•"
+                    snippets.append(f"{icon} {html.escape(task['description'][:24])}")
+                more = f"<br/><small>+ {len(cell_tasks) - 3} more</small>" if len(cell_tasks) > 3 else ""
+                cell_html = f"<div class='{cell_class}'><strong>{calendar_day.day}</strong><br/><small>{'<br/>'.join(snippets)}{more}</small></div>"
+                st.markdown(cell_html, unsafe_allow_html=True)
+
+else:
+    st.markdown('<div class="section-kicker">MOMENTUM OVER TIME</div><div class="section-title">Completion history</div>', unsafe_allow_html=True)
+    st.metric("Current daily streak", f"🔥 {streak} day(s)")
+    daily_completions = {}
+    for event in history:
+        event_date = str(event["completed_at"])[:10]
+        daily_completions[event_date] = daily_completions.get(event_date, 0) + 1
+    chart_days = [today - timedelta(days=offset) for offset in reversed(range(14))]
+    chart_data = [{"Date": day.strftime("%b ") + str(day.day), "Completed": daily_completions.get(day.isoformat(), 0)} for day in chart_days]
+    st.bar_chart(chart_data, x="Date", y="Completed", height=210)
+    if history:
+        st.markdown("**Recent completed tasks**")
+        for event in history[:30]:
+            event_date = str(event["completed_at"])[:10]
+            st.markdown(
+                f"<div class='history-item'>✓ &nbsp; <strong>{html.escape(event_date)}</strong> &nbsp; {html.escape(event['task_description'])}</div>",
+                unsafe_allow_html=True,
+            )
+        if len(history) > 30:
+            st.caption(f"Showing the latest 30 of {len(history)} completion events.")
+    else:
+        st.info("Completed tasks will appear here, along with your daily streak.")
 
 st.markdown('<div class="section-kicker">A HELPFUL NUDGE</div><div class="section-title">Your AI planning assistant</div>', unsafe_allow_html=True)
 st.caption("Ask about your next step, priorities, or the tasks you still have open.")
