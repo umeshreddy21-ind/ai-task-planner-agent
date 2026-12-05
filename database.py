@@ -115,7 +115,8 @@ def initialize_database(db_path: str | Path | None = None) -> None:
             f"""CREATE TABLE IF NOT EXISTS goals (
                 id {goal_id_type}, description TEXT NOT NULL, days INTEGER NOT NULL,
                 hours_per_day REAL NOT NULL, priority TEXT NOT NULL, deadline TEXT,
-                start_date TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                start_date TEXT, workspace_id TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )"""
         )
         connection.execute(
@@ -132,6 +133,10 @@ def initialize_database(db_path: str | Path | None = None) -> None:
         # Add the new date columns to databases created by the original app.
         if "start_date" not in _columns(connection, "goals"):
             connection.execute("ALTER TABLE goals ADD COLUMN start_date TEXT")
+        if "workspace_id" not in _columns(connection, "goals"):
+            # Old shared goals are intentionally left unassigned. New visitor
+            # workspaces will not inherit another user's existing tasks.
+            connection.execute("ALTER TABLE goals ADD COLUMN workspace_id TEXT")
         if "due_date" not in _columns(connection, "tasks"):
             connection.execute("ALTER TABLE tasks ADD COLUMN due_date TEXT")
 
@@ -165,33 +170,41 @@ def initialize_database(db_path: str | Path | None = None) -> None:
 
 def create_goal(description: str, days: int, hours_per_day: float, priority: str,
                 deadline: str | None = None, db_path: str | Path | None = None,
-                start_date: str | None = None) -> int:
+                start_date: str | None = None, workspace_id: str = "default") -> int:
     start_date = start_date or date.today().isoformat()
     with get_connection(db_path) as connection:
         if connection.postgres:
             row = connection.execute(
-                """INSERT INTO goals (description, days, hours_per_day, priority, deadline, start_date)
-                   VALUES (?, ?, ?, ?, ?, ?) RETURNING id""",
-                (description, days, hours_per_day, priority, deadline, start_date),
+                """INSERT INTO goals (description, days, hours_per_day, priority, deadline, start_date, workspace_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id""",
+                (description, days, hours_per_day, priority, deadline, start_date, workspace_id),
             ).fetchone()
             return int(row["id"])
         cursor = connection.execute(
-            """INSERT INTO goals (description, days, hours_per_day, priority, deadline, start_date)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (description, days, hours_per_day, priority, deadline, start_date),
+            """INSERT INTO goals (description, days, hours_per_day, priority, deadline, start_date, workspace_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (description, days, hours_per_day, priority, deadline, start_date, workspace_id),
         )
         return int(cursor.lastrowid)
 
 
-def get_goals(db_path: str | Path | None = None) -> list[dict]:
+def get_goals(db_path: str | Path | None = None, workspace_id: str = "default") -> list[dict]:
     with get_connection(db_path) as connection:
-        rows = connection.execute("SELECT * FROM goals ORDER BY id DESC").fetchall()
+        rows = connection.execute(
+            "SELECT * FROM goals WHERE workspace_id = ? ORDER BY id DESC", (workspace_id,)
+        ).fetchall()
     return [dict(row) for row in rows]
 
 
-def get_goal(goal_id: int, db_path: str | Path | None = None) -> dict | None:
+def get_goal(goal_id: int, db_path: str | Path | None = None,
+             workspace_id: str | None = None) -> dict | None:
     with get_connection(db_path) as connection:
-        row = connection.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
+        if workspace_id is None:
+            row = connection.execute("SELECT * FROM goals WHERE id = ?", (goal_id,)).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT * FROM goals WHERE id = ? AND workspace_id = ?", (goal_id, workspace_id)
+            ).fetchone()
     return dict(row) if row else None
 
 

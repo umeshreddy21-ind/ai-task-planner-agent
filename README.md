@@ -31,6 +31,9 @@ streamlit run app.py
 - Track a daily completion streak and review completion history.
 - Download a CSV or a printable HTML plan (open the HTML and choose **Print / Save as PDF**).
 - Ask the assistant about the selected goal and its saved task statuses.
+- Each new visitor gets a separate workspace link; bookmark it to return to that workspace.
+
+Workspace links are access links: anyone who has one can view and change its tasks. The app does not use user accounts or passwords, so do not put sensitive information in a plan.
 
 ## Storage and deployment
 
@@ -49,7 +52,7 @@ GEMINI_API_KEY = "your_gemini_api_key"
 DATABASE_URL = "postgresql://user:password@host:5432/database?sslmode=require"
 ```
 
-Keep these secrets private and never commit `.env` or database credentials to GitHub. The app automatically uses PostgreSQL when `DATABASE_URL` is configured and SQLite otherwise. Existing SQLite databases are migrated on startup.
+Keep these secrets private and never commit `.env` or database credentials to GitHub. The app automatically uses PostgreSQL when `DATABASE_URL` is configured and SQLite otherwise. Existing SQLite databases are migrated on startup. Goals created before workspace links were added remain stored but are hidden from new workspaces.
 
 ## Project files
 

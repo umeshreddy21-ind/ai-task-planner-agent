@@ -6,6 +6,8 @@ from datetime import date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 import html
+import re
+import secrets
 import sys
 
 import streamlit as st
@@ -127,6 +129,17 @@ st.set_page_config(
 )
 db.initialize_database()
 
+# The workspace token in the URL keeps a visitor's goals separate across
+# sessions. Sharing this workspace URL also shares access to its task data.
+workspace_id = str(st.query_params.get("workspace", ""))
+if not re.fullmatch(r"[A-Za-z0-9_-]{32}", workspace_id):
+    workspace_id = secrets.token_urlsafe(24)
+    st.query_params["workspace"] = workspace_id
+if st.session_state.get("_workspace_id") != workspace_id:
+    for state_key in ("selected_goal_id", "goal_selector", "assistant_goal_id", "chat_messages"):
+        st.session_state.pop(state_key, None)
+    st.session_state["_workspace_id"] = workspace_id
+
 st.markdown("""
 <style>
 :root { --ink:#17243b; --muted:#728097; --line:#e4eaf2; --mint:#42d6ad; --blue:#4c74ee; }
@@ -204,7 +217,7 @@ div[data-testid="stButton"] button { border-radius:11px; font-weight:700; }
 with st.sidebar:
     st.title("✦ Mini Planner")
     st.caption("A little structure goes a long way.")
-    st.caption(f"Storage: {db.database_mode()}")
+    st.caption("Bookmark this workspace link to return. Anyone with the link can access its tasks.")
     with st.form("goal_form", clear_on_submit=True):
         st.subheader("Create a goal")
         goal_text = st.text_area(
@@ -227,6 +240,7 @@ with st.sidebar:
                 goal_id = db.create_goal(
                     goal_text.strip(), int(days), float(hours), priority,
                     deadline.isoformat() if deadline else None, start_date=date.today().isoformat(),
+                    workspace_id=workspace_id,
                 )
                 generated, used_gemini, _ = ai.generate_plan(goal_text.strip(), int(days), float(hours), priority)
                 db.add_tasks(goal_id, generated)
@@ -235,7 +249,7 @@ with st.sidebar:
                 st.session_state["plan_notice"] = "Your tailored AI plan is ready." if used_gemini else "Sample plan ready. Add a Gemini key in Secrets for tailored AI plans."
             st.rerun()
 
-    goals = db.get_goals()
+    goals = db.get_goals(workspace_id=workspace_id)
     if goals:
         st.divider()
         st.subheader("Your goals")
@@ -251,9 +265,9 @@ with st.sidebar:
         st.session_state["selected_goal_id"] = selected_id
 
 
-goals = db.get_goals()
+goals = db.get_goals(workspace_id=workspace_id)
 selected_id = st.session_state.get("selected_goal_id")
-goal = db.get_goal(selected_id) if selected_id else None
+goal = db.get_goal(selected_id, workspace_id=workspace_id) if selected_id else None
 if not goal:
     st.markdown('<div class="page-kicker">A calmer way to get things done</div>', unsafe_allow_html=True)
     st.markdown("""
