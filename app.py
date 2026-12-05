@@ -6,8 +6,6 @@ from datetime import date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 import html
-import re
-import secrets
 import sys
 
 import streamlit as st
@@ -89,7 +87,7 @@ def render_task(task: dict, today: date, allow_reschedule: bool = False) -> None
             )
             if checked != bool(task["completed"]):
                 timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-                db.set_task_completed(task["id"], checked, completed_at=timestamp)
+                db.set_task_completed(task["id"], checked, completed_at=timestamp, user_id=user_id)
                 st.rerun()
         with col_text:
             title = f"~~{task['description']}~~" if task["completed"] else f"**{task['description']}**"
@@ -106,7 +104,7 @@ def render_task(task: dict, today: date, allow_reschedule: bool = False) -> None
 
         if allow_reschedule and not task["completed"] and due < today:
             if st.button("↗ Move to today", key=f"move_today_{task['id']}"):
-                db.reschedule_task(task["id"], today.isoformat())
+                db.reschedule_task(task["id"], today.isoformat(), user_id=user_id)
                 st.session_state["plan_notice"] = "Task moved to today."
                 st.rerun()
 
@@ -115,11 +113,11 @@ def render_task(task: dict, today: date, allow_reschedule: bool = False) -> None
             edit_col, delete_col = st.columns(2)
             with edit_col:
                 if st.button("Save changes", key=f"save_{task['id']}", disabled=not edited.strip()):
-                    db.update_task_description(task["id"], edited.strip())
+                    db.update_task_description(task["id"], edited.strip(), user_id=user_id)
                     st.rerun()
             with delete_col:
                 if st.button("Delete task", key=f"delete_{task['id']}"):
-                    db.delete_task(task["id"])
+                    db.delete_task(task["id"], user_id=user_id)
                     st.rerun()
 
 
@@ -128,17 +126,9 @@ st.set_page_config(
     initial_sidebar_state="auto",
 )
 db.initialize_database()
-
-# The workspace token in the URL keeps a visitor's goals separate across
-# sessions. Sharing this workspace URL also shares access to its task data.
-workspace_id = str(st.query_params.get("workspace", ""))
-if not re.fullmatch(r"[A-Za-z0-9_-]{32}", workspace_id):
-    workspace_id = secrets.token_urlsafe(24)
-    st.query_params["workspace"] = workspace_id
-if st.session_state.get("_workspace_id") != workspace_id:
-    for state_key in ("selected_goal_id", "goal_selector", "assistant_goal_id", "chat_messages"):
-        st.session_state.pop(state_key, None)
-    st.session_state["_workspace_id"] = workspace_id
+if "workspace" in st.query_params:
+    # Older builds used link-based workspaces. Account login now owns the data.
+    st.query_params.clear()
 
 st.markdown("""
 <style>
@@ -214,10 +204,78 @@ div[data-testid="stButton"] button { border-radius:11px; font-weight:700; }
 """, unsafe_allow_html=True)
 
 
+if not st.session_state.get("user_id"):
+    st.markdown('<div class="page-kicker">YOUR OWN PLANNING SPACE</div>', unsafe_allow_html=True)
+    st.markdown("""
+    <section class="welcome-hero">
+      <div class="hero-eyebrow">✦ MINI AI TASK PLANNER</div>
+      <h1>Sign in to plan your next steps.</h1>
+      <div class="hero-copy">Create an account or sign in to keep your goals, calendar, and progress in your own space. New accounts start empty.</div>
+      <div class="hero-tags"><span class="hero-tag">✧ Separate account data</span><span class="hero-tag">◷ Pick up where you left off</span><span class="hero-tag">↗ Progress stays yours</span></div>
+    </section>
+    """, unsafe_allow_html=True)
+
+    sign_in_tab, create_account_tab = st.tabs(["Sign in", "Create account"])
+    with sign_in_tab:
+        with st.form("login_form", clear_on_submit=True):
+            login_email = st.text_input("Email address", max_chars=254, key="login_email")
+            login_password = st.text_input("Password", type="password", max_chars=128, key="login_password")
+            login_clicked = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+        if login_clicked:
+            login_unavailable = False
+            try:
+                account = db.authenticate_user(login_email, login_password)
+            except Exception:
+                account = None
+                login_unavailable = True
+                st.error("Sign-in is temporarily unavailable. Please try again shortly.")
+            if account:
+                for state_key in ("selected_goal_id", "goal_selector", "assistant_goal_id", "chat_messages"):
+                    st.session_state.pop(state_key, None)
+                st.session_state["user_id"] = account["id"]
+                st.session_state["user_email"] = account["email"]
+                st.rerun()
+            elif not login_unavailable:
+                st.error("Email or password is incorrect.")
+
+    with create_account_tab:
+        with st.form("register_form", clear_on_submit=True):
+            register_email = st.text_input("Email address", max_chars=254, key="register_email")
+            register_password = st.text_input("Password (8–128 characters)", type="password", max_chars=128, key="register_password")
+            confirm_password = st.text_input("Confirm password", type="password", max_chars=128, key="confirm_password")
+            register_clicked = st.form_submit_button("Create account", type="primary", use_container_width=True)
+        if register_clicked:
+            if register_password != confirm_password:
+                st.error("The passwords do not match.")
+            else:
+                try:
+                    account = db.register_user(register_email, register_password)
+                except ValueError as error:
+                    st.error(str(error))
+                except Exception:
+                    st.error("Account creation is temporarily unavailable. Please try again shortly.")
+                else:
+                    for state_key in ("selected_goal_id", "goal_selector", "assistant_goal_id", "chat_messages"):
+                        st.session_state.pop(state_key, None)
+                    st.session_state["user_id"] = account["id"]
+                    st.session_state["user_email"] = account["email"]
+                    st.session_state["auth_notice"] = "Your account is ready. Start by creating a goal."
+                    st.rerun()
+    st.stop()
+
+user_id = int(st.session_state["user_id"])
+if auth_notice := st.session_state.pop("auth_notice", None):
+    st.success(auth_notice)
+
+
 with st.sidebar:
     st.title("✦ Mini Planner")
     st.caption("A little structure goes a long way.")
-    st.caption("Bookmark this workspace link to return. Anyone with the link can access its tasks.")
+    st.caption(f"Signed in as {st.session_state['user_email']}")
+    if st.button("Sign out", use_container_width=True):
+        for state_key in ("user_id", "user_email", "selected_goal_id", "goal_selector", "assistant_goal_id", "chat_messages"):
+            st.session_state.pop(state_key, None)
+        st.rerun()
     with st.form("goal_form", clear_on_submit=True):
         st.subheader("Create a goal")
         goal_text = st.text_area(
@@ -240,16 +298,16 @@ with st.sidebar:
                 goal_id = db.create_goal(
                     goal_text.strip(), int(days), float(hours), priority,
                     deadline.isoformat() if deadline else None, start_date=date.today().isoformat(),
-                    workspace_id=workspace_id,
+                    user_id=user_id,
                 )
                 generated, used_gemini, _ = ai.generate_plan(goal_text.strip(), int(days), float(hours), priority)
-                db.add_tasks(goal_id, generated)
+                db.add_tasks(goal_id, generated, user_id=user_id)
                 st.session_state["selected_goal_id"] = goal_id
                 st.session_state["goal_selector"] = goal_id
                 st.session_state["plan_notice"] = "Your tailored AI plan is ready." if used_gemini else "Sample plan ready. Add a Gemini key in Secrets for tailored AI plans."
             st.rerun()
 
-    goals = db.get_goals(workspace_id=workspace_id)
+    goals = db.get_goals(user_id)
     if goals:
         st.divider()
         st.subheader("Your goals")
@@ -265,9 +323,9 @@ with st.sidebar:
         st.session_state["selected_goal_id"] = selected_id
 
 
-goals = db.get_goals(workspace_id=workspace_id)
+goals = db.get_goals(user_id)
 selected_id = st.session_state.get("selected_goal_id")
-goal = db.get_goal(selected_id, workspace_id=workspace_id) if selected_id else None
+goal = db.get_goal(selected_id, user_id=user_id) if selected_id else None
 if not goal:
     st.markdown('<div class="page-kicker">A calmer way to get things done</div>', unsafe_allow_html=True)
     st.markdown("""
@@ -285,9 +343,9 @@ if not goal:
     """, unsafe_allow_html=True)
     st.stop()
 
-tasks = db.get_tasks(goal["id"])
+tasks = db.get_tasks(goal["id"], user_id=user_id)
 today = date.today()
-history = db.get_completion_history(goal["id"])
+history = db.get_completion_history(goal["id"], user_id=user_id)
 streak = current_streak(history, today)
 completed_count = sum(bool(task["completed"]) for task in tasks)
 pending_tasks = [task for task in tasks if not task["completed"]]
@@ -366,8 +424,8 @@ with actions[0]:
     if st.button("↻  Refresh my plan", use_container_width=True, disabled=not goal):
         with st.spinner("Refreshing your plan…"):
             generated, used_gemini, _ = ai.generate_plan(goal["description"], goal["days"], goal["hours_per_day"], goal["priority"])
-            db.delete_goal_tasks(goal["id"])
-            db.add_tasks(goal["id"], generated)
+            db.delete_goal_tasks(goal["id"], user_id=user_id)
+            db.add_tasks(goal["id"], generated, user_id=user_id)
         st.session_state["plan_notice"] = "Your plan has been refreshed." if used_gemini else "A sample plan was created. Add a Gemini key in Secrets for tailored AI plans."
         st.rerun()
 with actions[1]:
@@ -401,7 +459,7 @@ with st.expander("＋  Quick-add a task", expanded=False):
             st.error("Enter a short task description first.")
         else:
             db.create_task(goal["id"], manual_description.strip(), manual_date.isoformat(),
-                           int(manual_minutes), manual_priority)
+                           int(manual_minutes), manual_priority, user_id=user_id)
             st.session_state["plan_notice"] = "Your task was added to the plan."
             st.rerun()
 
@@ -530,6 +588,6 @@ for col, prompt, key in zip(quick_cols, ["What should I do next?", "Which task m
 question = st.chat_input("Ask anything about this plan…") or quick_question
 if question:
     st.session_state["chat_messages"].append({"role": "user", "content": question})
-    answer, _ = ai.answer_question(question, goal, db.get_tasks(goal["id"]))
+    answer, _ = ai.answer_question(question, goal, db.get_tasks(goal["id"], user_id=user_id))
     st.session_state["chat_messages"].append({"role": "assistant", "content": answer})
     st.rerun()
